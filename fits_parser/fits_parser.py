@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Read BTO binary telemetry and write the BTO subset of the COSI archive.
+Read BTO .bin telemetry or .txt hex logs and write the BTO COSI archive.
 
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -26,9 +27,9 @@ from astropy.time import Time
 
 
 # 1. Constants. Keep firmware-dependent assumptions together for review.
-VERSION = "6.0.0"
-ARCHIVE_FORMAT = "BTO_BINARY_FITS_V6"
-PREVIOUS_ARCHIVE_FORMATS = ("BTO_BINARY_FITS_V3", "BTO_BINARY_FITS_V4", "BTO_BINARY_FITS_V5")
+VERSION = "0.6.0.1"
+ARCHIVE_FORMAT = "BTO_BINARY_FITS_V0.6"
+PREVIOUS_ARCHIVE_FORMATS = ("BTO_BINARY_FITS_V0.3", "BTO_BINARY_FITS_V0.4", "BTO_BINARY_FITS_V0.5")
 GPS_AT_MET_ZERO = 1_419_724_818       # 2025-01-01 00:00:00 UTC
 MJDREFI = 60676
 MJDREFF = 69.184 / 86400.0          # The same reference instant, expressed in TT
@@ -65,8 +66,8 @@ class ParseError(ValueError):
 @dataclass(**DATACLASS_SLOTS)
 class Packet:
     source: int
-    offset: int                    # First byte in the original binary file
-    header_offset: int             # Absolute location of the CCSDS header
+    offset: int                    # Byte in binary input, or decoded bytes for a text log
+    header_offset: int             # CCSDS header in that same byte stream
     apid: int
     sequence: int
     data: bytes                    # Starts AFTER the six-byte primary header
@@ -84,7 +85,62 @@ class Packet:
         return float("nan")
 
 
-# 2. Binary framing. Never search inside payloads for a new sync word.
+# 2. Input transport and binary framing. Never search payloads for a sync word.
+def hex_line_bytes(line, path, number):
+    """A data line contains complete hex bytes; comments start with #."""
+    line = line.strip()
+    if number == 1 and line.startswith(b"\xef\xbb\xbf"):
+        line = line[3:].lstrip()
+    if not line or line.startswith(b"#"):
+        return b""
+    tokens = [word[2:] if word[:2].lower() == b"0x" else word for word in line.split()]
+    if any(re.fullmatch(rb"(?:[0-9a-fA-F]{2})+", word) is None for word in tokens):
+        raise ParseError(f"{path}, line {number}: expected hexadecimal packet bytes or a # comment")
+    return bytes.fromhex(b"".join(tokens).decode("ascii"))
+
+
+def is_packet_input(path):
+    """Directory scans include hex logs while ignoring unrelated text documents."""
+    suffix = path.suffix.lower()
+    if suffix == ".bin":
+        return True
+    if suffix != ".txt" or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        for number, line in enumerate(stream, 1):
+            if line.lstrip(b"\xef\xbb\xbf \t").upper().startswith(b"# BTO"):
+                return True
+            try:
+                row = hex_line_bytes(line, path, number)
+            except ParseError:
+                return False
+            if row:
+                return row.startswith(SYNC) or (len(row) >= 6 and row[0] >> 5 == 0)
+    return False
+
+
+@contextmanager
+def packet_stream(path):
+    """Convert only text transport; the packet decoder is shared with .bin input.
+
+    Large logs spill to an automatically removed temporary file. Offsets in
+    a text input refer to the decoded packet stream, not ASCII characters.
+    """
+    path = Path(path)
+    if path.suffix.lower() != ".txt":
+        with path.open("rb") as stream:
+            yield stream
+        return
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b") as stream:
+        with path.open("rb") as log:
+            for number, line in enumerate(log, 1):
+                stream.write(hex_line_bytes(line, path, number))
+        if not stream.tell():
+            raise ParseError(f"{path}: no hexadecimal packet data in text log")
+        stream.seek(0)
+        yield stream
+
+
 def xor_checksum(body):
     """BTO XOR16, seeded with FFFF; excludes EB90 and the checksum itself."""
     if len(body) % 2:
@@ -96,7 +152,7 @@ def xor_checksum(body):
 
 
 def read_packets(path, source=0, framing="auto", checksum="absent"):
-    """Yield length-delimited CCSDS packets from a .bin file.
+    """Yield length-delimited CCSDS packets from .bin or a .txt hex log.
 
     Total CCSDS bytes = 6 + (packet_length + 1). The uploaded binaries have
     neither EB90 nor an external checksum. Both are supported explicitly for
@@ -104,7 +160,7 @@ def read_packets(path, source=0, framing="auto", checksum="absent"):
     """
     if framing not in ("auto", "ccsds", "sync") or checksum not in ("absent", "required"):
         raise ValueError("Invalid framing or checksum option")
-    with Path(path).open("rb") as stream:
+    with packet_stream(path) as stream:
         first = stream.read(2)
         stream.seek(0)
         has_sync = first == SYNC if framing == "auto" else framing == "sync"
@@ -927,8 +983,8 @@ def collect_inputs(targets, output, recursive=True):
         if is_excluded_path(path, output) or (path.is_dir() and is_managed_archive(path)):
             raise ParseError(f"An output archive cannot be used as an input: {path}")
         if path.is_file():
-            if path.suffix.lower() != ".bin":
-                raise ParseError(f"Expected a .bin file: {path}")
+            if path.suffix.lower() not in (".bin", ".txt"):
+                raise ParseError(f"Expected a .bin file or .txt hex log: {path}")
             files.add(path)
         elif path.is_dir():
             if recursive:
@@ -938,16 +994,16 @@ def collect_inputs(targets, output, recursive=True):
                                if not is_excluded_path((base / name).resolve(), output)
                                and not is_managed_archive(base / name)]
                     files.update((base / name).resolve() for name in names
-                                 if Path(name).suffix.lower() == ".bin"
+                                 if is_packet_input(base / name)
                                  and not is_excluded_path((base / name).resolve(), output))
             else:
                 files.update(p.resolve() for p in path.iterdir()
-                             if p.is_file() and p.suffix.lower() == ".bin"
+                             if p.is_file() and is_packet_input(p)
                              and not is_excluded_path(p.resolve(), output))
         else:
             raise ParseError(f"Input does not exist: {path}")
     if not files:
-        raise ParseError("No .bin files found")
+        raise ParseError("No .bin files or .txt packet logs found")
     return sorted(files)
 
 
@@ -1062,7 +1118,7 @@ def build_archive(paths, output, *, clobber=True, overwrite=None, framing="auto"
     output = Path(output).resolve()
     paths = sorted({Path(p).resolve() for p in paths})
     if not paths or any(is_excluded_path(p, output) for p in paths):
-        raise ParseError("Provide input binaries outside the output archive")
+        raise ParseError("Provide .bin files or .txt hex logs outside the output archive")
     old = {}
     old_manifest = output / "manifest.json"
     if old_manifest.exists():
@@ -1128,6 +1184,8 @@ def build_archive(paths, output, *, clobber=True, overwrite=None, framing="auto"
             selected.add(source)
             report["selected_source_ids"].append(source)
             entry.update(source_path=str(path), bytes=path.stat().st_size)
+            if path.suffix.lower() == ".txt":
+                entry.update(input_format="hex_text", offset_basis="decoded_packet_bytes")
             entry.pop("duplicate_of", None)
             copied = archive_member(stage, entry["archived_path"])
             copied.parent.mkdir(parents=True, exist_ok=True)
@@ -1194,9 +1252,9 @@ def build_archive(paths, output, *, clobber=True, overwrite=None, framing="auto"
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("files", nargs="*", help="Binary files or directories")
+    parser.add_argument("files", nargs="*", help="Binary files, .txt hex logs or directories")
     parser.add_argument("--input", nargs="+", action="append", default=[],
-                        help="One or more files/folders; may be repeated")
+                        help="One or more .bin/.txt files or folders; may be repeated")
     parser.add_argument("-o", "--output", "--output-dir", dest="output_dir",
                         default="BTO_FITS_Archive", help="Archive directory")
     parser.add_argument("--recursive", action="store_true", default=True,
@@ -1213,7 +1271,7 @@ def main(argv=None):
     parser.add_argument("--checksum", choices=["absent", "required"], default="absent", help="External BTO XOR16; absent in samples")
     parser.add_argument("--calibration", type=Path, help="JSON replacing the supplied energy/housekeeping defaults")
     parser.add_argument("--level", choices=["l0", "l1", "all"], default="l1",
-                        help="l0 preserves binaries; l1/all also writes ICD L1 FITS")
+                        help="l0 preserves originals; l1/all also writes ICD L1 FITS")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     try:
@@ -1223,7 +1281,7 @@ def main(argv=None):
         output = output_arg.resolve()
         targets = args.files + [item for group in args.input for item in group]
         if not targets:
-            parser.error("provide --input or positional .bin files")
+            parser.error("provide --input or positional .bin/.txt files")
         paths = collect_inputs(targets, output, args.recursive)
         report = build_archive(paths, output, clobber=args.clobber == "yes", framing=args.framing,
                                checksum=args.checksum, calibration=read_calibration(args.calibration), level=args.level)
@@ -1242,3 +1300,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
